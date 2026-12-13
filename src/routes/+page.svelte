@@ -17,7 +17,13 @@
 		WaniKaniError
 	} from '$lib/wanikani/api';
 	import type { LevelRadical, NextReviewBatch } from '$lib/wanikani/api';
-	import type { ReviewCard, WKAssignment, WKSubject, WKUser } from '$lib/wanikani/types';
+	import type {
+		ReviewCard,
+		WKAssignment,
+		WKReviewStatistic,
+		WKSubject,
+		WKUser
+	} from '$lib/wanikani/types';
 	import { primaryMeaning, subjectImageUrl, subjectRouteId } from '$lib/wanikani/matching';
 	import type { WeakestItem } from '$lib/wanikani/weakest-items';
 	import type { DailyReviewActivity } from '$lib/wanikani/daily-review-activity';
@@ -25,7 +31,7 @@
 
 	const REVIEW_COUNT_KEY = 'wk-flash:last-due-count';
 	const NEW_LESSONS_PER_DAY_KEY = 'wk-flash:new-lessons-per-day';
-	const FORECAST_HORIZON_DAYS = 14;
+	const FORECAST_WINDOW_DAYS = [30, 60, 90, 180, 365] as const;
 	const hour = new Date().getHours();
 	const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
 
@@ -76,9 +82,11 @@
 	let forecastAssignments = $state<WKAssignment[] | null>(null);
 	let forecastSubjects = $state<WKSubject[] | null>(null);
 	let forecastCurrentLevel = $state<number | null>(null);
+	let forecastReviewStatistics = $state<WKReviewStatistic[] | null>(null);
 	let forecastLoading = $state(false);
 	let forecastError = $state('');
 	let forecastRequest = false;
+	let forecastHorizonDays = $state(30);
 
 	const dailyReviewForecast = $derived.by(() => {
 		if (!forecastAssignments || !forecastSubjects || forecastCurrentLevel === null) return null;
@@ -87,7 +95,8 @@
 			subjects: forecastSubjects,
 			currentLevel: forecastCurrentLevel,
 			newLessonsPerDay,
-			horizonDays: FORECAST_HORIZON_DAYS,
+			reviewStatistics: forecastReviewStatistics,
+			horizonDays: forecastHorizonDays,
 			now: new Date(now)
 		});
 	});
@@ -110,10 +119,14 @@
 		forecastLoading = true;
 		forecastError = '';
 		try {
-			const data = await getJLPTProgressData($apiKey, { includeForecastData: false });
+			const data = await getJLPTProgressData($apiKey, {
+				includeForecastData: false,
+				includeReviewStatistics: true
+			});
 			forecastAssignments = data.activityAssignments;
 			forecastSubjects = data.activitySubjects;
 			forecastCurrentLevel = data.currentLevel;
+			forecastReviewStatistics = data.reviewStatistics;
 		} catch (cause) {
 			forecastError = cause instanceof WaniKaniError
 				? cause.message
@@ -685,21 +698,31 @@
 			<div class="review-forecast-heading">
 				<div>
 					<h2 id="review-forecast-heading">Daily review forecast</h2>
-					<p>Estimated queue size over the next {FORECAST_HORIZON_DAYS} days.</p>
+					<p>Estimated queue size over the next {forecastHorizonDays} days.</p>
 				</div>
-				<label class="new-lessons-control" for="new-lessons-per-day">
-					<span>New lessons / day</span>
-					<input
-						id="new-lessons-per-day"
-						type="number"
-						min="0"
-						max="100"
-						step="1"
-						bind:value={newLessonsPerDay}
-						onchange={(event) => persistNewLessonsPerDay(Number(event.currentTarget.value))}
-						disabled={forecastLoading && !dailyReviewForecast}
-					/>
-				</label>
+				<div class="forecast-controls">
+					<label class="forecast-window-control" for="forecast-window-days">
+						<span>Estimate window</span>
+						<select id="forecast-window-days" bind:value={forecastHorizonDays}>
+							{#each FORECAST_WINDOW_DAYS as days}
+								<option value={days}>{days} days</option>
+							{/each}
+						</select>
+					</label>
+					<label class="new-lessons-control" for="new-lessons-per-day">
+						<span>New lessons / day</span>
+						<input
+							id="new-lessons-per-day"
+							type="number"
+							min="0"
+							max="100"
+							step="1"
+							bind:value={newLessonsPerDay}
+							onchange={(event) => persistNewLessonsPerDay(Number(event.currentTarget.value))}
+							disabled={forecastLoading && !dailyReviewForecast}
+						/>
+					</label>
+				</div>
 			</div>
 			{#if forecastLoading && !dailyReviewForecast}
 				<p class="muted" role="status">Estimating review load...</p>
@@ -732,39 +755,56 @@
 					Peak day ~{dailyReviewForecast.peakDailyReviews} review{dailyReviewForecast.peakDailyReviews === 1 ? '' : 's'}
 					· {dailyReviewForecast.totalReviews} total over {dailyReviewForecast.horizonDays} days
 				</p>
-				<div class="forecast-chart" role="img" aria-label="Projected reviews per day for the next {FORECAST_HORIZON_DAYS} days">
-					{#each dailyReviewForecast.days as day, index (day.dayKey)}
-						<div class="forecast-day" title="{formatForecastDayLabel(day.start, index)}: {day.total} reviews ({day.existing} current, {day.fromNewLessons} from new lessons)">
-							<div class="forecast-bar-track" aria-hidden="true">
-								<div
-									class="forecast-bar-stack"
-									style="height: {forecastPeak ? (day.total / forecastPeak) * 100 : 0}%"
-								>
-									{#if day.fromNewLessons > 0}
-										<span
-											class="forecast-bar from-new"
-											style="flex: {day.fromNewLessons} 1 0"
-										></span>
-									{/if}
-									{#if day.existing > 0}
-										<span
-											class="forecast-bar existing"
-											style="flex: {day.existing} 1 0"
-										></span>
-									{/if}
+				<p class="forecast-accuracy muted">
+					Accuracy {dailyReviewForecast.accuracyPercent}%{dailyReviewForecast.accuracySource === 'fallback' ? ' assumed' : ''}
+					→ ~{dailyReviewForecast.projectedAccuracyPercent}% by the end of this window
+				</p>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex (The scroll region needs keyboard focus.) -->
+				<div
+					class="forecast-chart-viewport"
+					role="region"
+					tabindex="0"
+					aria-label="Scrollable daily review forecast"
+				>
+					<div
+						class="forecast-chart"
+						role="img"
+						aria-label="Projected reviews per day for the next {forecastHorizonDays} days"
+						style="--forecast-day-count: {dailyReviewForecast.days.length}"
+					>
+						{#each dailyReviewForecast.days as day, index (day.dayKey)}
+							<div class="forecast-day" title="{formatForecastDayLabel(day.start, index)}: {day.total} reviews ({day.existing} current, {day.fromNewLessons} from new lessons)">
+								<div class="forecast-bar-track" aria-hidden="true">
+									<div
+										class="forecast-bar-stack"
+										style="height: {forecastPeak ? (day.total / forecastPeak) * 100 : 0}%"
+									>
+										{#if day.fromNewLessons > 0}
+											<span
+												class="forecast-bar from-new"
+												style="flex: {day.fromNewLessons} 1 0"
+											></span>
+										{/if}
+										{#if day.existing > 0}
+											<span
+												class="forecast-bar existing"
+												style="flex: {day.existing} 1 0"
+											></span>
+										{/if}
+									</div>
 								</div>
+								<strong>{day.total}</strong>
+								<span>{formatForecastDayLabel(day.start, index)}</span>
 							</div>
-							<strong>{day.total}</strong>
-							<span>{formatForecastDayLabel(day.start, index)}</span>
-						</div>
-					{/each}
+						{/each}
+					</div>
 				</div>
 				<p class="forecast-legend muted">
 					<span class="legend-swatch existing" aria-hidden="true"></span> Current queue
 					<span class="legend-swatch from-new" aria-hidden="true"></span> From new lessons
 				</p>
 				<p class="forecast-note muted">
-					Assumes correct answers and steady lesson pace. New items use your current level’s SRS intervals.
+					Review attempts account for your lifetime correct accuracy. Accuracy gradually improves toward 95% when you review every day. New items use your current level’s SRS intervals.
 				</p>
 			{/if}
 		</section>
@@ -983,6 +1023,13 @@
 		font-size: 0.9rem;
 	}
 
+	.forecast-controls {
+		display: flex;
+		align-items: flex-end;
+		gap: 0.75rem;
+	}
+
+	.forecast-window-control,
 	.new-lessons-control {
 		display: grid;
 		gap: 0.35rem;
@@ -990,6 +1037,7 @@
 		font-size: 0.8rem;
 	}
 
+	.forecast-window-control select,
 	.new-lessons-control input {
 		width: 5rem;
 		padding: 0.5rem 0.65rem;
@@ -998,6 +1046,10 @@
 		background: var(--surface);
 		color: var(--text);
 		font: inherit;
+	}
+
+	.forecast-window-control select {
+		width: 7.25rem;
 	}
 
 	.forecast-summary {
@@ -1030,11 +1082,30 @@
 		font-size: 0.85rem;
 	}
 
+	.forecast-accuracy {
+		margin: -0.45rem 0 0.85rem;
+		font-size: 0.85rem;
+	}
+
+	.forecast-chart-viewport {
+		max-width: 100%;
+		overflow-x: auto;
+		padding-bottom: 0.35rem;
+		scrollbar-gutter: stable;
+	}
+
+	.forecast-chart-viewport:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+
 	.forecast-chart {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(2.75rem, 1fr));
+		grid-template-columns: repeat(var(--forecast-day-count), 2.75rem);
 		gap: 0.45rem;
 		align-items: end;
+		width: max-content;
+		min-width: 100%;
 		min-height: 8.5rem;
 	}
 

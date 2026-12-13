@@ -32,6 +32,11 @@
 			text: 'Coverage by JLPT level, weakest items from your review stats, search across kanji and vocabulary, and a level-up forecast.'
 		},
 		{
+			icon: 'forecast',
+			title: 'Review load forecast',
+			text: 'Choose a 30–365 day window and see expected daily reviews, adjusted for your accuracy and steady review habits.'
+		},
+		{
 			icon: 'theme',
 			title: 'Dark and light mode',
 			text: 'Dark mode is the default and easy on the eyes at night. Turn on light mode in Settings if you study in a bright room.'
@@ -90,7 +95,7 @@
 				</h1>
 				<p class="lede">
 					WK Flash is built for speed. You get meaning and reading on one card, keyboard-first grading, and
-					analytics that show your JLPT coverage, your weakest items, and when you’ll level up.
+					analytics that show your JLPT coverage, your weakest items, and how your review load will change.
 				</p>
 				<div class="cta-row">
 					<a class="button primary" href="/settings">Connect WaniKani</a>
@@ -108,7 +113,7 @@
 					</div>
 					<div>
 						<dt>Live analytics</dt>
-						<dd>JLPT coverage, weakest items, level-up forecast</dd>
+						<dd>JLPT coverage, weakest items, review-load forecast</dd>
 					</div>
 				</dl>
 			</div>
@@ -261,6 +266,16 @@
 									stroke-linejoin="round"
 								/>
 							</svg>
+						{:else if feature.icon === 'forecast'}
+							<svg viewBox="0 0 24 24" fill="none">
+								<path
+									d="M4 19V13M10 19V8M16 19v-6M22 19V5"
+									stroke="currentColor"
+									stroke-width="1.8"
+									stroke-linecap="round"
+								/>
+								<path d="m4 10 6-4 6 4 6-7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+							</svg>
 						{:else}
 							<svg viewBox="0 0 24 24" fill="none">
 								<path
@@ -285,7 +300,7 @@
 			<h2 id="analytics-heading">Know exactly where you stand</h2>
 			<p class="section-lede">
 				Track JLPT kanji and vocabulary by level, search across your progress, see your weakest items, and
-				see a level-up forecast based on your current reviews.
+				forecast your review load based on your accuracy and daily study habits.
 			</p>
 			<div class="analytics-grid" aria-hidden="true">
 				<article class="analytics-panel">
@@ -320,6 +335,38 @@
 					<p class="forecast-label">Level 12 → 13</p>
 					<strong>About 6 days</strong>
 					<p>Based on current-level kanji and your recent review pace.</p>
+				</article>
+				<article class="analytics-panel review-load">
+					<h3>Review load <em>30-day sample</em></h3>
+					<div class="review-load-summary">
+						<div>
+							<span>Average / day</span>
+							<strong>~42</strong>
+						</div>
+						<div>
+							<span>Accuracy</span>
+							<strong>89% → 94%</strong>
+						</div>
+					</div>
+					<div class="review-load-bars" aria-hidden="true">
+						<i style="height: 38%"></i>
+						<i style="height: 52%"></i>
+						<i style="height: 67%"></i>
+						<i style="height: 82%"></i>
+						<i style="height: 96%"></i>
+						<i style="height: 74%"></i>
+						<i style="height: 61%"></i>
+						<i style="height: 69%"></i>
+						<i style="height: 58%"></i>
+						<i style="height: 64%"></i>
+						<i style="height: 54%"></i>
+						<i style="height: 60%"></i>
+						<i style="height: 51%"></i>
+						<i style="height: 56%"></i>
+						<i style="height: 47%"></i>
+						<i style="height: 52%"></i>
+					</div>
+					<p>Uses your WaniKani accuracy and projects gradual improvement if you review daily.</p>
 				</article>
 			</div>
 		</div>
@@ -959,6 +1006,47 @@
 		font-weight: 700;
 		letter-spacing: 0.04em;
 		text-transform: uppercase;
+	}
+
+	.review-load {
+		grid-column: 1 / -1;
+	}
+
+	.review-load-summary {
+		display: flex;
+		justify-content: space-between;
+		gap: 1.5rem;
+	}
+
+	.review-load-summary div {
+		display: grid;
+		gap: 0.25rem;
+	}
+
+	.review-load-summary span {
+		color: var(--muted);
+		font-size: 0.75rem;
+	}
+
+	.review-load-summary strong {
+		font-size: 1.35rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.review-load-bars {
+		display: flex;
+		align-items: flex-end;
+		gap: 0.25rem;
+		height: 3.5rem;
+		margin-top: 1.1rem;
+		border-bottom: 1px solid var(--border);
+	}
+
+	.review-load-bars i {
+		flex: 1;
+		min-width: 0;
+		border-radius: 3px 3px 0 0;
+		background: linear-gradient(180deg, #a855f7, #2563eb);
 	}
 
 	.features,

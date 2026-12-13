@@ -459,7 +459,7 @@ export async function getImmediatelyAvailableReviewAssignments(
 
 export async function getJLPTProgressData(
 	apiToken: string,
-	options: { includeForecastData?: boolean } = {}
+	options: { includeForecastData?: boolean; includeReviewStatistics?: boolean } = {}
 ): Promise<{
 	kanji: { subjects: WKSubject[]; assignments: WKAssignment[] };
 	vocabulary: { subjects: WKSubject[]; assignments: WKAssignment[] };
@@ -486,6 +486,7 @@ export async function getJLPTProgressData(
 		Date.now() - matchingCache.assignmentsFetchedAt < JLPT_ASSIGNMENTS_CACHE_TTL;
 	const types = 'radical,kanji,vocabulary,kana_vocabulary';
 	const includeForecastData = options.includeForecastData ?? true;
+	const includeReviewStatistics = options.includeReviewStatistics ?? includeForecastData;
 	const [subjects, assignments, reviewStatistics, levelProgressions] = await Promise.all([
 		subjectsAreFresh
 			? Promise.resolve(matchingCache.subjects)
@@ -493,7 +494,7 @@ export async function getJLPTProgressData(
 		assignmentsAreFresh
 			? Promise.resolve(matchingCache.assignments)
 			: wkFetchAllPages<WKAssignment>(`/assignments?subject_types=${types}&levels=${assignmentLevels}`, apiToken),
-		includeForecastData
+		includeReviewStatistics
 			? wkFetchAllPages<WKReviewStatistic>('/review_statistics', apiToken).catch((error: unknown) => {
 				console.warn('Could not load WaniKani review statistics.', error);
 				return null;

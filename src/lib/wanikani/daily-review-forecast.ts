@@ -1,4 +1,4 @@
-import type { WKAssignment, WKSubject } from './types';
+import type { WKAssignment, WKReviewStatistic, WKSubject } from './types';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -26,6 +26,9 @@ export type DailyReviewForecast = {
 	peakDailyReviews: number;
 	totalReviews: number;
 	totalFromNewLessons: number;
+	accuracyPercent: number;
+	projectedAccuracyPercent: number;
+	accuracySource: 'measured' | 'fallback';
 };
 
 export type DailyReviewForecastOptions = {
@@ -33,9 +36,33 @@ export type DailyReviewForecastOptions = {
 	subjects: WKSubject[];
 	currentLevel: number;
 	newLessonsPerDay: number;
+	reviewStatistics?: WKReviewStatistic[] | null;
 	horizonDays?: number;
 	now?: Date;
 };
+
+export function calculateReviewAccuracy(reviewStatistics: WKReviewStatistic[] | null): number | null {
+	let correct = 0;
+	let answers = 0;
+	for (const statistic of reviewStatistics ?? []) {
+		if (statistic.data.hidden) continue;
+		const meaningCorrect = statistic.data.meaning_correct ?? 0;
+		const readingCorrect = statistic.data.reading_correct ?? 0;
+		correct += meaningCorrect + readingCorrect;
+		answers += meaningCorrect + (statistic.data.meaning_incorrect ?? 0) +
+			readingCorrect + (statistic.data.reading_incorrect ?? 0);
+	}
+	return answers > 0 ? Math.round((correct / answers) * 1000) / 10 : null;
+}
+
+function projectedAccuracy(currentAccuracy: number, dayIndex: number): number {
+	const targetAccuracy = 95;
+	// Exponential improvement gives a fast initial gain and a bounded long-term target.
+	const improvementTimeDays = 90;
+	if (currentAccuracy >= targetAccuracy) return currentAccuracy;
+	return currentAccuracy + (targetAccuracy - currentAccuracy) *
+		(1 - Math.exp(-dayIndex / improvementTimeDays));
+}
 
 function intervalHours(stage: number, level: number): number | null {
 	const intervals = level <= 2 ? ACCELERATED_INTERVAL_HOURS : NORMAL_INTERVAL_HOURS;
@@ -100,13 +127,17 @@ export function calculateDailyReviewForecast({
 	subjects,
 	currentLevel,
 	newLessonsPerDay,
+	reviewStatistics,
 	horizonDays = 14,
 	now = new Date()
 }: DailyReviewForecastOptions): DailyReviewForecast {
-	const safeHorizon = Number.isFinite(horizonDays) ? Math.max(1, Math.min(60, Math.round(horizonDays))) : 14;
+	const safeHorizon = Number.isFinite(horizonDays) ? Math.max(1, Math.min(365, Math.round(horizonDays))) : 14;
 	const safeNewLessons = Number.isFinite(newLessonsPerDay)
 		? Math.max(0, Math.min(100, Math.round(newLessonsPerDay)))
 		: 0;
+	const measuredAccuracy = calculateReviewAccuracy(reviewStatistics ?? null);
+	const accuracyPercent = measuredAccuracy ?? 90;
+	const accuracySource = measuredAccuracy === null ? 'fallback' : 'measured';
 	const rangeStart = startOfLocalDay(now).getTime();
 	const subjectsById = new Map(subjects.map((subject) => [subject.id, subject]));
 	const existingCounts = Array.from({ length: safeHorizon }, () => 0);
@@ -138,13 +169,17 @@ export function calculateDailyReviewForecast({
 
 	const days: ForecastDay[] = existingCounts.map((existing, index) => {
 		const start = new Date(rangeStart + index * DAY_MS);
-		const fromNewLessons = newLessonCounts[index];
+		const accuracy = Math.max(0.01, projectedAccuracy(accuracyPercent, index) / 100);
+		const existingAttempts = existing > 0 ? existing / accuracy : 0;
+		const fromNewLessons = newLessonCounts[index] > 0
+			? newLessonCounts[index] / accuracy
+			: 0;
 		return {
 			dayKey: localDayKey(start),
 			start,
-			existing,
-			fromNewLessons,
-			total: existing + fromNewLessons
+			existing: Math.round(existingAttempts * 10) / 10,
+			fromNewLessons: Math.round(fromNewLessons * 10) / 10,
+			total: Math.round((existingAttempts + fromNewLessons) * 10) / 10
 		};
 	});
 
@@ -162,6 +197,9 @@ export function calculateDailyReviewForecast({
 		averageExistingDailyReviews: roundAverage(totalExisting),
 		peakDailyReviews,
 		totalReviews,
-		totalFromNewLessons
+		totalFromNewLessons,
+		accuracyPercent,
+		projectedAccuracyPercent: Math.round(projectedAccuracy(accuracyPercent, safeHorizon - 1) * 10) / 10,
+		accuracySource
 	};
 }
