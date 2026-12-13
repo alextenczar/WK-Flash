@@ -90,7 +90,6 @@
 
 	function reveal() {
 		revealed = true;
-		if (current && $reviewAudioSettings.autoplayAfterAnswer) playAudio(current);
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
@@ -162,7 +161,8 @@
 		undoSnapshot = null;
 		phase = snapshot.phase;
 		index = snapshot.index;
-		revealed = snapshot.revealed;
+		// Same as reviews: the restored card starts unflipped so it can be answered again.
+		revealed = false;
 		reviewQueue = snapshot.reviewQueue;
 		submitError = '';
 		resetMoreInfo();
@@ -177,9 +177,11 @@
 	}
 
 	function next() {
+		const lesson = current;
 		rememberStateForUndo();
 		resetMoreInfo();
 		submitError = '';
+		if (lesson && $reviewAudioSettings.autoplayAfterAnswer) playAudio(lesson);
 		if (index >= cards.length - 1) {
 			phase = 'review';
 			reviewQueue = [...cards];
@@ -207,6 +209,7 @@
 		resetMoreInfo();
 		revealed = false;
 		submitError = '';
+		if ($reviewAudioSettings.autoplayAfterAnswer) playAudio(card);
 
 		if (!wasCorrect) {
 			const rest = reviewQueue.slice(1);

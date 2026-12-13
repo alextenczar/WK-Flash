@@ -12,17 +12,20 @@
 		getCachedReviewQueue,
 		getSubjectsByIds,
 		getReviewOverview,
+		getJLPTProgressData,
 		REVIEW_QUEUE_FRESH_MS,
 		WaniKaniError
 	} from '$lib/wanikani/api';
 	import type { LevelRadical, NextReviewBatch } from '$lib/wanikani/api';
-	import type { ReviewCard, WKUser } from '$lib/wanikani/types';
-	import type { WKSubject } from '$lib/wanikani/types';
+	import type { ReviewCard, WKAssignment, WKSubject, WKUser } from '$lib/wanikani/types';
 	import { primaryMeaning, subjectImageUrl, subjectRouteId } from '$lib/wanikani/matching';
 	import type { WeakestItem } from '$lib/wanikani/weakest-items';
 	import type { DailyReviewActivity } from '$lib/wanikani/daily-review-activity';
+	import { calculateDailyReviewForecast } from '$lib/wanikani/daily-review-forecast';
 
 	const REVIEW_COUNT_KEY = 'wk-flash:last-due-count';
+	const NEW_LESSONS_PER_DAY_KEY = 'wk-flash:new-lessons-per-day';
+	const FORECAST_HORIZON_DAYS = 14;
 	const hour = new Date().getHours();
 	const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
 
@@ -69,6 +72,63 @@
 	let clientReady = $state(false);
 	let loadingRequest = false;
 	let refreshedForBatch: string | null = null;
+	let newLessonsPerDay = $state(5);
+	let forecastAssignments = $state<WKAssignment[] | null>(null);
+	let forecastSubjects = $state<WKSubject[] | null>(null);
+	let forecastCurrentLevel = $state<number | null>(null);
+	let forecastLoading = $state(false);
+	let forecastError = $state('');
+	let forecastRequest = false;
+
+	const dailyReviewForecast = $derived.by(() => {
+		if (!forecastAssignments || !forecastSubjects || forecastCurrentLevel === null) return null;
+		return calculateDailyReviewForecast({
+			assignments: forecastAssignments,
+			subjects: forecastSubjects,
+			currentLevel: forecastCurrentLevel,
+			newLessonsPerDay,
+			horizonDays: FORECAST_HORIZON_DAYS,
+			now: new Date(now)
+		});
+	});
+	const forecastPeak = $derived(dailyReviewForecast?.peakDailyReviews ?? 0);
+
+	function clampNewLessonsPerDay(value: number): number {
+		if (!Number.isFinite(value)) return 0;
+		return Math.max(0, Math.min(100, Math.round(value)));
+	}
+
+	function persistNewLessonsPerDay(value: number) {
+		newLessonsPerDay = clampNewLessonsPerDay(value);
+		writePersistent(NEW_LESSONS_PER_DAY_KEY, String(newLessonsPerDay));
+	}
+
+	async function loadDailyReviewForecast(forceRefresh = false) {
+		if (!$apiKey || !navigator.onLine || forecastRequest) return;
+		if (!forceRefresh && forecastAssignments && forecastSubjects && forecastCurrentLevel !== null) return;
+		forecastRequest = true;
+		forecastLoading = true;
+		forecastError = '';
+		try {
+			const data = await getJLPTProgressData($apiKey, { includeForecastData: false });
+			forecastAssignments = data.activityAssignments;
+			forecastSubjects = data.activitySubjects;
+			forecastCurrentLevel = data.currentLevel;
+		} catch (cause) {
+			forecastError = cause instanceof WaniKaniError
+				? cause.message
+				: 'Unable to estimate upcoming review load.';
+		} finally {
+			forecastLoading = false;
+			forecastRequest = false;
+		}
+	}
+
+	function formatForecastDayLabel(date: Date, index: number): string {
+		if (index === 0) return 'Today';
+		if (index === 1) return 'Tomorrow';
+		return new Intl.DateTimeFormat(undefined, { weekday: 'short' }).format(date);
+	}
 
 	function showCachedQueue(
 		cards: ReviewCard[],
@@ -120,6 +180,7 @@
 					cachedQueue.weakestItems,
 					cachedQueue.dailyReviewActivity
 				);
+				void loadDailyReviewForecast();
 				return;
 			}
 			const overview = await getReviewOverview($apiKey);
@@ -135,6 +196,7 @@
 				overview.weakestItems,
 				overview.dailyReviewActivity
 			);
+			void loadDailyReviewForecast(forceRefresh);
 		} catch (e) {
 			if (cachedQueue) {
 				showCachedQueue(
@@ -189,6 +251,10 @@
 				const cachedCount = Number(storedCount);
 				if (Number.isInteger(cachedCount) && cachedCount >= 0) reviewCount = cachedCount;
 			}
+			const storedNewLessons = Number(readPersistent(NEW_LESSONS_PER_DAY_KEY));
+			if (Number.isInteger(storedNewLessons) && storedNewLessons >= 0) {
+				newLessonsPerDay = clampNewLessonsPerDay(storedNewLessons);
+			}
 			const cachedQueue = await getCachedReviewQueue();
 			nextReviewBatch = cachedQueue?.nextReviewBatch;
 			upcomingReviewBatches = cachedQueue?.upcomingReviewBatches;
@@ -213,6 +279,7 @@
 				return;
 			}
 			await load();
+			void loadDailyReviewForecast();
 		})();
 		return () => {
 			window.clearInterval(countdownTimer);
@@ -614,6 +681,94 @@
 			</section>
 		{/if}
 
+		<section class="review-forecast" aria-labelledby="review-forecast-heading">
+			<div class="review-forecast-heading">
+				<div>
+					<h2 id="review-forecast-heading">Daily review forecast</h2>
+					<p>Estimated queue size over the next {FORECAST_HORIZON_DAYS} days.</p>
+				</div>
+				<label class="new-lessons-control" for="new-lessons-per-day">
+					<span>New lessons / day</span>
+					<input
+						id="new-lessons-per-day"
+						type="number"
+						min="0"
+						max="100"
+						step="1"
+						bind:value={newLessonsPerDay}
+						onchange={(event) => persistNewLessonsPerDay(Number(event.currentTarget.value))}
+						disabled={forecastLoading && !dailyReviewForecast}
+					/>
+				</label>
+			</div>
+			{#if forecastLoading && !dailyReviewForecast}
+				<p class="muted" role="status">Estimating review load...</p>
+			{:else if forecastError && !dailyReviewForecast}
+				<p class="error" role="status">{forecastError}</p>
+				<button type="button" onclick={() => void loadDailyReviewForecast(true)}>Retry</button>
+			{:else if !dailyReviewForecast}
+				<p class="muted">
+					{typeof navigator !== 'undefined' && !navigator.onLine
+						? 'Connect once to estimate future review load from your assignments.'
+						: 'Review forecast will appear after your assignments load.'}
+				</p>
+			{:else}
+				<div class="forecast-summary">
+					<div>
+						<span>Average reviews / day</span>
+						<p>
+							{#if dailyReviewForecast.newLessonsPerDay > 0}
+								~{dailyReviewForecast.averageExistingDailyReviews} from current queue +
+								~{Math.round((dailyReviewForecast.averageDailyReviews - dailyReviewForecast.averageExistingDailyReviews) * 10) / 10}
+								from {dailyReviewForecast.newLessonsPerDay} new lesson{dailyReviewForecast.newLessonsPerDay === 1 ? '' : 's'}/day
+							{:else}
+								Current scheduled items only — raise new lessons/day to see how the load grows
+							{/if}
+						</p>
+					</div>
+					<strong>~{dailyReviewForecast.averageDailyReviews}</strong>
+				</div>
+				<p class="forecast-peak muted">
+					Peak day ~{dailyReviewForecast.peakDailyReviews} review{dailyReviewForecast.peakDailyReviews === 1 ? '' : 's'}
+					· {dailyReviewForecast.totalReviews} total over {dailyReviewForecast.horizonDays} days
+				</p>
+				<div class="forecast-chart" role="img" aria-label="Projected reviews per day for the next {FORECAST_HORIZON_DAYS} days">
+					{#each dailyReviewForecast.days as day, index (day.dayKey)}
+						<div class="forecast-day" title="{formatForecastDayLabel(day.start, index)}: {day.total} reviews ({day.existing} current, {day.fromNewLessons} from new lessons)">
+							<div class="forecast-bar-track" aria-hidden="true">
+								<div
+									class="forecast-bar-stack"
+									style="height: {forecastPeak ? (day.total / forecastPeak) * 100 : 0}%"
+								>
+									{#if day.fromNewLessons > 0}
+										<span
+											class="forecast-bar from-new"
+											style="flex: {day.fromNewLessons} 1 0"
+										></span>
+									{/if}
+									{#if day.existing > 0}
+										<span
+											class="forecast-bar existing"
+											style="flex: {day.existing} 1 0"
+										></span>
+									{/if}
+								</div>
+							</div>
+							<strong>{day.total}</strong>
+							<span>{formatForecastDayLabel(day.start, index)}</span>
+						</div>
+					{/each}
+				</div>
+				<p class="forecast-legend muted">
+					<span class="legend-swatch existing" aria-hidden="true"></span> Current queue
+					<span class="legend-swatch from-new" aria-hidden="true"></span> From new lessons
+				</p>
+				<p class="forecast-note muted">
+					Assumes correct answers and steady lesson pace. New items use your current level’s SRS intervals.
+				</p>
+			{/if}
+		</section>
+
 		{#if weakestItems}
 			<section class="weakest-items" aria-labelledby="weakest-items-heading">
 				<div class="level-kanji-heading">
@@ -801,6 +956,167 @@
 	.weakest-rate {
 		color: #c084fc;
 		font-variant-numeric: tabular-nums;
+	}
+
+	.review-forecast {
+		margin-top: 2rem;
+		padding-top: 1rem;
+		border-top: 1px solid var(--border);
+	}
+
+	.review-forecast-heading {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 1rem;
+		margin-bottom: 0.75rem;
+	}
+
+	.review-forecast-heading h2 {
+		margin: 0;
+		font-size: 1rem;
+	}
+
+	.review-forecast-heading p {
+		margin: 0.25rem 0 0;
+		color: var(--muted);
+		font-size: 0.9rem;
+	}
+
+	.new-lessons-control {
+		display: grid;
+		gap: 0.35rem;
+		color: var(--muted);
+		font-size: 0.8rem;
+	}
+
+	.new-lessons-control input {
+		width: 5rem;
+		padding: 0.5rem 0.65rem;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--surface);
+		color: var(--text);
+		font: inherit;
+	}
+
+	.forecast-summary {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+		padding: 0.8rem 0;
+		border-block: 1px solid var(--border);
+	}
+
+	.forecast-summary span {
+		font-weight: 600;
+	}
+
+	.forecast-summary p {
+		margin: 0.25rem 0 0;
+		color: var(--muted);
+		font-size: 0.8rem;
+	}
+
+	.forecast-summary strong {
+		flex: 0 0 auto;
+		font-size: 1.8rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.forecast-peak {
+		margin: 0.5rem 0 0.85rem;
+		font-size: 0.85rem;
+	}
+
+	.forecast-chart {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(2.75rem, 1fr));
+		gap: 0.45rem;
+		align-items: end;
+		min-height: 8.5rem;
+	}
+
+	.forecast-day {
+		display: grid;
+		grid-template-rows: 5.5rem auto auto;
+		justify-items: center;
+		gap: 0.2rem;
+		min-width: 0;
+		color: var(--muted);
+		font-size: 0.7rem;
+		text-align: center;
+	}
+
+	.forecast-day strong {
+		color: var(--text);
+		font-size: 0.85rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.forecast-bar-track {
+		display: flex;
+		align-items: flex-end;
+		justify-content: center;
+		width: 100%;
+		height: 100%;
+		padding: 0 0.2rem;
+		border-bottom: 1px solid var(--border);
+	}
+
+	.forecast-bar-stack {
+		display: flex;
+		flex-direction: column;
+		justify-content: flex-end;
+		width: 70%;
+		min-height: 0;
+		overflow: hidden;
+		border-radius: 3px 3px 0 0;
+	}
+
+	.forecast-bar {
+		display: block;
+		min-height: 0;
+		width: 100%;
+	}
+
+	.forecast-bar.existing {
+		background: var(--accent);
+	}
+
+	.forecast-bar.from-new {
+		background: color-mix(in srgb, var(--accent) 40%, var(--surface-alt));
+	}
+
+	.forecast-legend {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem 0.85rem;
+		margin: 0.85rem 0 0;
+		font-size: 0.8rem;
+	}
+
+	.legend-swatch {
+		display: inline-block;
+		width: 0.7rem;
+		height: 0.7rem;
+		border-radius: 2px;
+		vertical-align: -0.1rem;
+	}
+
+	.legend-swatch.existing {
+		background: var(--accent);
+	}
+
+	.legend-swatch.from-new {
+		background: color-mix(in srgb, var(--accent) 35%, var(--surface-alt));
+	}
+
+	.forecast-note {
+		margin: 0.5rem 0 0;
+		font-size: 0.8rem;
 	}
 
 	.upcoming-reviews {
