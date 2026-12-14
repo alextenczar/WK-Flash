@@ -96,6 +96,8 @@
 			currentLevel: forecastCurrentLevel,
 			newLessonsPerDay,
 			reviewStatistics: forecastReviewStatistics,
+			currentReviewCount: reviewCount ?? undefined,
+			todayUpcomingReviewCount: todayUpcomingReviewCount ?? undefined,
 			horizonDays: forecastHorizonDays,
 			now: new Date(now)
 		});
@@ -160,7 +162,7 @@
 		if (cachedWeakestItems !== undefined) weakestItems = cachedWeakestItems;
 		dailyReviewActivity = cachedDailyReviewActivity ?? null;
 		reviewCount = navigator.onLine && serverReviewCount !== undefined
-			? serverReviewCount
+			? Math.max(0, serverReviewCount - pendingAssignmentIds.size)
 			: availableCards.length;
 		hasCachedReviewQueue = availableCards.length > 0;
 		writePersistent(REVIEW_COUNT_KEY, String(reviewCount));
@@ -311,6 +313,17 @@
 	const totalUpcomingReviews = $derived(
 		upcomingReviewBatches?.reduce((total, batch) => total + batch.count, 0) ?? null
 	);
+	const todayUpcomingReviewCount = $derived.by(() => {
+		if (!upcomingReviewBatches) return null;
+		const endOfToday = new Date(now);
+		endOfToday.setHours(24, 0, 0, 0);
+		return upcomingReviewBatches.reduce((total, batch) => {
+			const availableAt = Date.parse(batch.availableAt);
+			return availableAt >= now && availableAt < endOfToday.getTime()
+				? total + batch.count
+				: total;
+		}, 0);
+	});
 	const hourlyUpcomingReviews = $derived.by(() => {
 		const start = new Date(now);
 		start.setMinutes(0, 0, 0);
@@ -804,7 +817,7 @@
 					<span class="legend-swatch from-new" aria-hidden="true"></span> From new lessons
 				</p>
 				<p class="forecast-note muted">
-					Review attempts account for your lifetime correct accuracy. Accuracy gradually improves toward 95% when you review every day. New items use your current level’s SRS intervals.
+					Today combines your exact due queue with reviews scheduled later today. Future review attempts account for your lifetime correct accuracy and gradually improve toward 95% when you review every day. New items use your current level’s SRS intervals.
 				</p>
 			{/if}
 		</section>

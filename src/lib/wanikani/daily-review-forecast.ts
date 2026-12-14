@@ -37,6 +37,10 @@ export type DailyReviewForecastOptions = {
 	currentLevel: number;
 	newLessonsPerDay: number;
 	reviewStatistics?: WKReviewStatistic[] | null;
+	/** Exact queue size due now, when known. */
+	currentReviewCount?: number;
+	/** Scheduled reviews that become due later today. */
+	todayUpcomingReviewCount?: number;
 	horizonDays?: number;
 	now?: Date;
 };
@@ -128,6 +132,8 @@ export function calculateDailyReviewForecast({
 	currentLevel,
 	newLessonsPerDay,
 	reviewStatistics,
+	currentReviewCount,
+	todayUpcomingReviewCount,
 	horizonDays = 14,
 	now = new Date()
 }: DailyReviewForecastOptions): DailyReviewForecast {
@@ -138,6 +144,14 @@ export function calculateDailyReviewForecast({
 	const measuredAccuracy = calculateReviewAccuracy(reviewStatistics ?? null);
 	const accuracyPercent = measuredAccuracy ?? 90;
 	const accuracySource = measuredAccuracy === null ? 'fallback' : 'measured';
+	const exactCurrentReviewCount = currentReviewCount !== undefined &&
+		Number.isInteger(currentReviewCount) && currentReviewCount >= 0
+		? currentReviewCount
+		: null;
+	const exactTodayUpcomingReviewCount = todayUpcomingReviewCount !== undefined &&
+		Number.isInteger(todayUpcomingReviewCount) && todayUpcomingReviewCount >= 0
+		? todayUpcomingReviewCount
+		: null;
 	const rangeStart = startOfLocalDay(now).getTime();
 	const subjectsById = new Map(subjects.map((subject) => [subject.id, subject]));
 	const existingCounts = Array.from({ length: safeHorizon }, () => 0);
@@ -170,8 +184,13 @@ export function calculateDailyReviewForecast({
 	const days: ForecastDay[] = existingCounts.map((existing, index) => {
 		const start = new Date(rangeStart + index * DAY_MS);
 		const accuracy = Math.max(0.01, projectedAccuracy(accuracyPercent, index) / 100);
-		const existingAttempts = existing > 0 ? existing / accuracy : 0;
-		const fromNewLessons = newLessonCounts[index] > 0
+		const existingAttempts = index === 0 && exactCurrentReviewCount !== null &&
+			exactTodayUpcomingReviewCount !== null
+			? exactCurrentReviewCount + exactTodayUpcomingReviewCount
+			: existing > 0
+				? existing / accuracy
+				: 0;
+		const fromNewLessons = index > 0 && newLessonCounts[index] > 0
 			? newLessonCounts[index] / accuracy
 			: 0;
 		return {
