@@ -16,6 +16,7 @@ const JLPT_ASSIGNMENTS_CACHE_TTL = 5 * 60 * 1000;
 const MAX_RATE_LIMIT_RETRIES = 2;
 const REVIEW_QUEUE_CACHE_PATH = '/__wk-flash-cache/review-queue';
 const JLPT_PROGRESS_CACHE_PATH = '/__wk-flash-cache/jlpt-progress-v3';
+const PAGE_DATA_CACHE_PATH = '/__wk-flash-cache/page-data';
 export const REVIEW_QUEUE_FRESH_MS = 60 * 1000;
 const PAGE_DATA_CACHE_TTL = 2 * 60 * 1000;
 let pageDataCacheEpoch = 0;
@@ -135,6 +136,69 @@ function jlptProgressCacheRequest(): Request {
 	return new Request(new URL(JLPT_PROGRESS_CACHE_PATH, location.origin));
 }
 
+async function pageDataCacheRequest(apiToken: string, page: string): Promise<Request | null> {
+	if (!browser || !globalThis.crypto?.subtle) return null;
+	try {
+		const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(apiToken));
+		const key = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+		return new Request(new URL(`${PAGE_DATA_CACHE_PATH}/${key}/${page}`, location.origin));
+	} catch {
+		return null;
+	}
+}
+
+async function getCachedPageData<T>(
+	apiToken: string,
+	page: string,
+	isValue: (value: unknown) => value is T
+): Promise<TimedCacheEntry<T> | null> {
+	const cache = await openSubjectCache();
+	const request = await pageDataCacheRequest(apiToken, page);
+	if (!cache || !request) return null;
+	try {
+		const response = await cache.match(request);
+		if (!response) return null;
+		const snapshot = (await response.json()) as { fetchedAt?: unknown; value?: unknown };
+		if (
+			typeof snapshot.fetchedAt !== 'number' ||
+			Date.now() - snapshot.fetchedAt < 0 ||
+			Date.now() - snapshot.fetchedAt >= PAGE_DATA_CACHE_TTL ||
+			!isValue(snapshot.value)
+		) {
+			await cache.delete(request);
+			return null;
+		}
+		return { fetchedAt: snapshot.fetchedAt, value: snapshot.value };
+	} catch {
+		return null;
+	}
+}
+
+async function cachePageData<T>(apiToken: string, page: string, value: T, fetchedAt: number): Promise<void> {
+	const cache = await openSubjectCache();
+	const request = await pageDataCacheRequest(apiToken, page);
+	if (!cache || !request) return;
+	try {
+		await cache.put(
+			request,
+			new Response(JSON.stringify({ fetchedAt, value }), {
+				headers: { 'Content-Type': 'application/json' }
+			})
+		);
+	} catch {
+		// Page data remains available in memory if persistent caching fails.
+	}
+}
+
+async function clearCachedPageData(cache: Cache): Promise<void> {
+	const requests = await cache.keys();
+	await Promise.all(
+		requests
+			.filter((request) => new URL(request.url).pathname.startsWith(`${PAGE_DATA_CACHE_PATH}/`))
+			.map((request) => cache.delete(request))
+	);
+}
+
 async function getCachedJLPTProgressData(cache: Cache | null): Promise<CachedJLPTProgressData | null> {
 	if (!cache) return null;
 	try {
@@ -172,14 +236,11 @@ async function cacheJLPTProgressData(
 }
 
 async function invalidateCachedJLPTAssignments(): Promise<void> {
-	pageDataCacheEpoch++;
-	reviewOverviewCache.clear();
-	reviewOverviewRequests.clear();
-	jlptProgressDataCache.clear();
-	jlptProgressDataRequests.clear();
+	clearMemoryPageDataCaches();
 	const cache = await openSubjectCache();
 	if (!cache) return;
 	try {
+		await clearCachedPageData(cache);
 		const request = jlptProgressCacheRequest();
 		const response = await cache.match(request);
 		if (!response) return;
@@ -263,10 +324,12 @@ function isCachedWeakestItems(value: unknown): value is WeakestItem[] {
 }
 
 export async function clearCachedReviewQueue(): Promise<void> {
+	clearMemoryPageDataCaches();
 	const cache = await openSubjectCache();
 	if (!cache) return;
 	try {
 		await cache.delete(reviewQueueCacheRequest());
+		await clearCachedPageData(cache);
 	} catch {
 		// Cache cleanup should not prevent changing API keys.
 	}
@@ -491,13 +554,23 @@ export async function getJLPTProgressData(
 	if (pending) return pending;
 
 	const requestEpoch = pageDataCacheEpoch;
-	const request = fetchJLPTProgressData(apiToken, { includeForecastData, includeReviewStatistics })
-		.then((value) => {
-			if (requestEpoch === pageDataCacheEpoch) {
-				jlptProgressDataCache.set(cacheKey, { fetchedAt: Date.now(), value });
+	const page = `analytics-${includeForecastData ? 1 : 0}-${includeReviewStatistics ? 1 : 0}`;
+	const request = (async () => {
+		if (!options.forceRefresh) {
+			const persisted = await getCachedPageData(apiToken, page, isJLPTProgressData);
+			if (persisted) {
+				if (requestEpoch === pageDataCacheEpoch) jlptProgressDataCache.set(cacheKey, persisted);
+				return persisted.value;
 			}
-			return value;
-		})
+		}
+		const value = await fetchJLPTProgressData(apiToken, { includeForecastData, includeReviewStatistics });
+		if (requestEpoch === pageDataCacheEpoch) {
+			const fetchedAt = Date.now();
+			jlptProgressDataCache.set(cacheKey, { fetchedAt, value });
+			void cachePageData(apiToken, page, value, fetchedAt);
+		}
+		return value;
+	})()
 		.finally(() => {
 			if (jlptProgressDataRequests.get(cacheKey) === request) {
 				jlptProgressDataRequests.delete(cacheKey);
@@ -505,6 +578,28 @@ export async function getJLPTProgressData(
 		});
 	jlptProgressDataRequests.set(cacheKey, request);
 	return request;
+}
+
+function isJLPTProgressData(value: unknown): value is JLPTProgressData {
+	if (typeof value !== 'object' || value === null) return false;
+	const data = value as Record<string, unknown>;
+	return (
+		typeof data.currentLevel === 'number' &&
+		typeof data.maxAccessibleLevel === 'number' &&
+		typeof data.maxSubjectLevel === 'number' &&
+		Array.isArray(data.activitySubjects) &&
+		Array.isArray(data.activityAssignments) &&
+		(data.reviewStatistics === null || Array.isArray(data.reviewStatistics)) &&
+		(data.levelProgressions === null || Array.isArray(data.levelProgressions)) &&
+		typeof data.kanji === 'object' &&
+		data.kanji !== null &&
+		Array.isArray((data.kanji as Record<string, unknown>).subjects) &&
+		Array.isArray((data.kanji as Record<string, unknown>).assignments) &&
+		typeof data.vocabulary === 'object' &&
+		data.vocabulary !== null &&
+		Array.isArray((data.vocabulary as Record<string, unknown>).subjects) &&
+		Array.isArray((data.vocabulary as Record<string, unknown>).assignments)
+	);
 }
 
 async function fetchJLPTProgressData(
@@ -906,6 +1001,29 @@ const jlptProgressDataCache = new Map<
 >();
 const jlptProgressDataRequests = new Map<string, Promise<Awaited<ReturnType<typeof fetchJLPTProgressData>>>>();
 
+function clearMemoryPageDataCaches(): void {
+	pageDataCacheEpoch++;
+	reviewOverviewCache.clear();
+	reviewOverviewRequests.clear();
+	jlptProgressDataCache.clear();
+	jlptProgressDataRequests.clear();
+}
+
+function isReviewOverview(value: unknown): value is ReviewOverview {
+	if (typeof value !== 'object' || value === null) return false;
+	const data = value as Record<string, unknown>;
+	const user = data.user;
+	return (
+		typeof data.reviewCount === 'number' &&
+		Array.isArray(data.cards) &&
+		typeof user === 'object' &&
+		user !== null &&
+		typeof (user as Record<string, unknown>).username === 'string' &&
+		(data.currentLevelKanji === null || Array.isArray(data.currentLevelKanji)) &&
+		(data.currentLevelRadicals === null || Array.isArray(data.currentLevelRadicals))
+	);
+}
+
 export async function getReviewOverview(
 	apiToken: string,
 	options: { forceRefresh?: boolean } = {}
@@ -918,13 +1036,22 @@ export async function getReviewOverview(
 	if (pending) return pending;
 
 	const requestEpoch = pageDataCacheEpoch;
-	const request = fetchReviewOverview(apiToken)
-		.then((value) => {
-			if (requestEpoch === pageDataCacheEpoch) {
-				reviewOverviewCache.set(apiToken, { fetchedAt: Date.now(), value });
+	const request = (async () => {
+		if (!options.forceRefresh) {
+			const persisted = await getCachedPageData(apiToken, 'dashboard', isReviewOverview);
+			if (persisted) {
+				if (requestEpoch === pageDataCacheEpoch) reviewOverviewCache.set(apiToken, persisted);
+				return persisted.value;
 			}
-			return value;
-		})
+		}
+		const value = await fetchReviewOverview(apiToken);
+		if (requestEpoch === pageDataCacheEpoch) {
+			const fetchedAt = Date.now();
+			reviewOverviewCache.set(apiToken, { fetchedAt, value });
+			void cachePageData(apiToken, 'dashboard', value, fetchedAt);
+		}
+		return value;
+	})()
 		.finally(() => {
 			if (reviewOverviewRequests.get(apiToken) === request) {
 				reviewOverviewRequests.delete(apiToken);

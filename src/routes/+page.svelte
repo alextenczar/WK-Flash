@@ -243,7 +243,7 @@
 
 	onMount(() => {
 		clientReady = true;
-		const handleOnline = () => void load(true);
+		const handleOnline = () => void load();
 		const countdownTimer = window.setInterval(() => {
 			now = Date.now();
 			if (
@@ -534,7 +534,7 @@
 		{:else}
 			<a href="/settings">Check your API key in Settings</a>
 		{/if}
-		<button type="button" onclick={() => void load(true)}>Refresh</button>
+		<button type="button" onclick={() => void load()}>Refresh</button>
 	{:else}
 		<h1>{greeting}, {user?.username}!</h1>
 		<p>
