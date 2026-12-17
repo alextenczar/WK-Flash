@@ -253,7 +253,7 @@
 		return `/analytics/results?${params}`;
 	}
 
-	async function refreshProgress() {
+	async function refreshProgress(forceRefresh = false) {
 		if (!$apiKey) {
 			progress = null;
 			vocabularyProgress = null;
@@ -266,7 +266,7 @@
 		loading = true;
 		error = '';
 		try {
-			const data = await getJLPTProgressData($apiKey);
+			const data = await getJLPTProgressData($apiKey, { forceRefresh });
 			progress = data.kanji;
 			vocabularyProgress = data.vocabulary;
 			levelUpData = {
@@ -299,7 +299,7 @@
 <div class="container analytics-page">
 	<div class="page-heading">
 		<h1>Analytics</h1>
-		<button type="button" onclick={refreshProgress} disabled={loading || !$apiKey} aria-label="Refresh JLPT progress">
+		<button type="button" onclick={() => void refreshProgress(true)} disabled={loading || !$apiKey} aria-label="Refresh JLPT progress">
 			Refresh
 		</button>
 	</div>

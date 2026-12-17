@@ -17,6 +17,8 @@ const MAX_RATE_LIMIT_RETRIES = 2;
 const REVIEW_QUEUE_CACHE_PATH = '/__wk-flash-cache/review-queue';
 const JLPT_PROGRESS_CACHE_PATH = '/__wk-flash-cache/jlpt-progress-v3';
 export const REVIEW_QUEUE_FRESH_MS = 60 * 1000;
+const PAGE_DATA_CACHE_TTL = 2 * 60 * 1000;
+let pageDataCacheEpoch = 0;
 
 interface CachedJLPTProgressData {
 	userId: string;
@@ -26,6 +28,18 @@ interface CachedJLPTProgressData {
 	assignmentsFetchedAt: number;
 	subjects: WKSubject[];
 	assignments: WKAssignment[];
+}
+
+interface JLPTProgressData {
+	kanji: { subjects: WKSubject[]; assignments: WKAssignment[] };
+	vocabulary: { subjects: WKSubject[]; assignments: WKAssignment[] };
+	activitySubjects: WKSubject[];
+	activityAssignments: WKAssignment[];
+	reviewStatistics: WKReviewStatistic[] | null;
+	levelProgressions: WKLevelProgression[] | null;
+	currentLevel: number;
+	maxAccessibleLevel: number;
+	maxSubjectLevel: number;
 }
 
 export interface NextReviewBatch {
@@ -158,6 +172,11 @@ async function cacheJLPTProgressData(
 }
 
 async function invalidateCachedJLPTAssignments(): Promise<void> {
+	pageDataCacheEpoch++;
+	reviewOverviewCache.clear();
+	reviewOverviewRequests.clear();
+	jlptProgressDataCache.clear();
+	jlptProgressDataRequests.clear();
 	const cache = await openSubjectCache();
 	if (!cache) return;
 	try {
@@ -459,18 +478,39 @@ export async function getImmediatelyAvailableReviewAssignments(
 
 export async function getJLPTProgressData(
 	apiToken: string,
+	options: { includeForecastData?: boolean; includeReviewStatistics?: boolean; forceRefresh?: boolean } = {}
+): Promise<JLPTProgressData> {
+	const includeForecastData = options.includeForecastData ?? true;
+	const includeReviewStatistics = options.includeReviewStatistics ?? includeForecastData;
+	const cacheKey = `${apiToken}\u0000${includeForecastData ? 1 : 0}\u0000${includeReviewStatistics ? 1 : 0}`;
+	const cached = jlptProgressDataCache.get(cacheKey);
+	if (!options.forceRefresh && cached && Date.now() - cached.fetchedAt < PAGE_DATA_CACHE_TTL) {
+		return cached.value;
+	}
+	const pending = jlptProgressDataRequests.get(cacheKey);
+	if (pending) return pending;
+
+	const requestEpoch = pageDataCacheEpoch;
+	const request = fetchJLPTProgressData(apiToken, { includeForecastData, includeReviewStatistics })
+		.then((value) => {
+			if (requestEpoch === pageDataCacheEpoch) {
+				jlptProgressDataCache.set(cacheKey, { fetchedAt: Date.now(), value });
+			}
+			return value;
+		})
+		.finally(() => {
+			if (jlptProgressDataRequests.get(cacheKey) === request) {
+				jlptProgressDataRequests.delete(cacheKey);
+			}
+		});
+	jlptProgressDataRequests.set(cacheKey, request);
+	return request;
+}
+
+async function fetchJLPTProgressData(
+	apiToken: string,
 	options: { includeForecastData?: boolean; includeReviewStatistics?: boolean } = {}
-): Promise<{
-	kanji: { subjects: WKSubject[]; assignments: WKAssignment[] };
-	vocabulary: { subjects: WKSubject[]; assignments: WKAssignment[] };
-	activitySubjects: WKSubject[];
-	activityAssignments: WKAssignment[];
-	reviewStatistics: WKReviewStatistic[] | null;
-	levelProgressions: WKLevelProgression[] | null;
-	currentLevel: number;
-	maxAccessibleLevel: number;
-	maxSubjectLevel: number;
-}> {
+): Promise<JLPTProgressData> {
 	const user = await getUser(apiToken);
 	const maxAccessibleLevel = Math.min(user.level, user.subscription.max_level_granted);
 	const maxSubjectLevel = user.subscription.max_level_granted;
@@ -666,10 +706,16 @@ async function getAccessibleAssignments(apiToken: string): Promise<{
 	const assignments = currentSubjectIds.length
 		? await getAssignmentsBySubjectIds(apiToken, currentSubjectIds)
 		: await getReviewAssignments(apiToken);
+	// The review summary can briefly retain an item just submitted; the assignment's due time is authoritative.
+	const now = Date.now();
+	const reviewAssignments = assignments.filter((assignment) => {
+		const availableAt = assignment.data.available_at ? Date.parse(assignment.data.available_at) : Number.NaN;
+		return Number.isFinite(availableAt) && availableAt <= now;
+	});
 	return {
 		user,
-		assignments,
-		reviewCount: currentSubjectIds.length || assignments.length,
+		assignments: reviewAssignments,
+		reviewCount: reviewAssignments.length,
 		upcoming,
 		maxAccessibleLevel
 	};
@@ -765,7 +811,7 @@ async function getCurrentLevelRadicals(apiToken: string, level: number): Promise
 	}
 }
 
-export async function getReviewOverview(apiToken: string): Promise<{
+async function fetchReviewOverview(apiToken: string): Promise<{
 	user: WKUser;
 	reviewCount: number;
 	cards: ReviewCard[];
@@ -847,6 +893,45 @@ export async function getReviewOverview(apiToken: string): Promise<{
 		currentLevelKanji,
 		currentLevelRadicals
 	};
+}
+
+type ReviewOverview = Awaited<ReturnType<typeof fetchReviewOverview>>;
+type TimedCacheEntry<T> = { fetchedAt: number; value: T };
+
+const reviewOverviewCache = new Map<string, TimedCacheEntry<ReviewOverview>>();
+const reviewOverviewRequests = new Map<string, Promise<ReviewOverview>>();
+const jlptProgressDataCache = new Map<
+	string,
+	TimedCacheEntry<Awaited<ReturnType<typeof fetchJLPTProgressData>>>
+>();
+const jlptProgressDataRequests = new Map<string, Promise<Awaited<ReturnType<typeof fetchJLPTProgressData>>>>();
+
+export async function getReviewOverview(
+	apiToken: string,
+	options: { forceRefresh?: boolean } = {}
+): Promise<ReviewOverview> {
+	const cached = reviewOverviewCache.get(apiToken);
+	if (!options.forceRefresh && cached && Date.now() - cached.fetchedAt < PAGE_DATA_CACHE_TTL) {
+		return cached.value;
+	}
+	const pending = reviewOverviewRequests.get(apiToken);
+	if (pending) return pending;
+
+	const requestEpoch = pageDataCacheEpoch;
+	const request = fetchReviewOverview(apiToken)
+		.then((value) => {
+			if (requestEpoch === pageDataCacheEpoch) {
+				reviewOverviewCache.set(apiToken, { fetchedAt: Date.now(), value });
+			}
+			return value;
+		})
+		.finally(() => {
+			if (reviewOverviewRequests.get(apiToken) === request) {
+				reviewOverviewRequests.delete(apiToken);
+			}
+		});
+	reviewOverviewRequests.set(apiToken, request);
+	return request;
 }
 
 /**

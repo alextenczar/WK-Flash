@@ -198,7 +198,7 @@
 				void loadDailyReviewForecast();
 				return;
 			}
-			const overview = await getReviewOverview($apiKey);
+			const overview = await getReviewOverview($apiKey, { forceRefresh });
 			user = overview.user;
 			currentLevelKanji = overview.currentLevelKanji;
 			currentLevelRadicals = overview.currentLevelRadicals;
